@@ -1,126 +1,114 @@
 import asyncio
 import logging
 
-from .generic import Generic
+from mesh.node import Node
+from mesh.gatt import MeshGattNode
+from tools import Config
 
-from bluetooth_mesh import models
 
-
-class Light(Generic):
+class Light(Node):
     """
-    Generic interface for light nodes
+    Tunable White light node via GATT Proxy bearer.
 
-    Tracks the available feature of the light. Currently supports
-        - GenericOnOffServer
-            - turn on and off
-        - LightLightnessServer
-            - set brightness
-        - LightCTLServer
-            - set color temperature
+    Bypasses bluetooth-meshd entirely and connects directly to the node
+    via BLE GATT (Mesh Proxy Service 0x1828).
 
-    For now only a single element is supported.
+    Supports:
+      - Generic OnOff (turn on/off)
+      - Light Lightness (brightness 0-65535)
+      - Light CTL (brightness + color temperature, for Tunable White)
     """
 
-    OnOffProperty = "onoff"
+    OnOffProperty      = "onoff"
     BrightnessProperty = "brightness"
     TemperatureProperty = "temperature"
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
+    def __init__(self, uuid, type, unicast, count, configured=False, config=None):
+        super().__init__(uuid, type, unicast, count, configured, config)
 
-        self._features = set()
+        # All three features always available for Haefele Tunable White nodes
+        self._features = {
+            Light.OnOffProperty,
+            Light.BrightnessProperty,
+            Light.TemperatureProperty,
+        }
 
-    def supports(self, property):
-        return property in self._features
+        # GATT node — MAC and keys come from config.yaml
+        self._gatt: MeshGattNode = None
 
-    async def turn_on(self):
-        await self.set_onoff_unack(True, transition_time=0.5)
+    def supports(self, prop):
+        return prop in self._features
 
-    async def turn_off(self):
-        await self.set_onoff_unack(False, transition_time=0.5)
-
-    async def set_brightness(self, brightness):
-        if self._is_model_bound(models.LightLightnessServer):
-            await self.set_lightness_unack(brightness, transition_time=0.5)
-        elif self._is_model_bound(models.LightCTLServer):
-            await self.set_ctl_unack(brightness=brightness)
-
-    async def set_kelvin(self, temperature):
-        if self._is_model_bound(models.LightCTLServer):
-            await self.set_ctl_unack(temperature)
-
-    async def set_mireds(self, temperature):
-        if self._is_model_bound(models.LightCTLServer):
-            await self.set_ctl_unack(1000000 // temperature)
+    # ------------------------------------------------------------------
+    # Bind: connect via GATT instead of D-Bus
+    # ------------------------------------------------------------------
 
     async def bind(self, app):
-        await super().bind(app)
+        """Connect to the node via GATT Proxy and mark as ready."""
+        self._app = app
 
-        if await self.bind_model(models.GenericOnOffServer):
-            self._features.add(Light.OnOffProperty)
-            await self.get_onoff()
+        mac      = self.config.require("mac")
+        net_key  = self.config.require("net_key")
+        app_key  = self.config.require("app_key")
+        iv_index = self.config.optional("iv_index", 0)
+        src      = self.config.optional("src_address", 0x0050)
 
-        if await self.bind_model(models.LightLightnessServer):
-            self._features.add(Light.OnOffProperty)
-            self._features.add(Light.BrightnessProperty)
-            await self.get_lightness()
+        self._gatt = MeshGattNode(
+            mac      = mac,
+            unicast  = self.unicast,
+            net_key_hex = net_key,
+            app_key_hex = app_key,
+            iv_index = iv_index,
+            src_address = src,
+        )
 
-        if await self.bind_model(models.LightCTLServer):
-            self._features.add(Light.TemperatureProperty)
-            self._features.add(Light.BrightnessProperty)
-            await self.get_ctl()
+        try:
+            await self._gatt.connect(timeout=20.0)
+            logging.info(f"[Light] {self} connected via GATT")
+            self.ready.set()
+        except Exception:
+            logging.exception(f"[Light] Failed to connect {self} via GATT")
 
-    async def set_onoff_unack(self, onoff, **kwargs):
-        self.notify(Light.OnOffProperty, onoff)
+    # ------------------------------------------------------------------
+    # Commands
+    # ------------------------------------------------------------------
 
-        client = self._app.elements[0][models.GenericOnOffClient]
-        await client.set_onoff_unack(self.unicast, self._app.app_keys[0][0], onoff, **kwargs)
+    async def turn_on(self):
+        await self._ensure_connected()
+        await self._gatt.set_onoff(True)
+        self.notify(Light.OnOffProperty, True)
 
-    async def get_onoff(self):
-        client = self._app.elements[0][models.GenericOnOffClient]
-        state = await client.get_light_status([self.unicast], self._app.app_keys[0][0])
+    async def turn_off(self):
+        await self._ensure_connected()
+        await self._gatt.set_onoff(False)
+        self.notify(Light.OnOffProperty, False)
 
-        result = state[self.unicast]
-        if result is None:
-            logging.warn(f"Received invalid result {state}")
-        elif not isinstance(result, BaseException):
-            self.notify(Light.OnOffProperty, result["present_onoff"])
+    async def set_brightness(self, brightness):
+        """brightness: 0-255 (HA scale) -> converted to 0-65535 (BT Mesh)"""
+        await self._ensure_connected()
+        mesh_brightness = int(brightness / 255 * 65535)
+        temp = self.retained(Light.TemperatureProperty, 4000)
+        await self._gatt.set_ctl(mesh_brightness, temp)
+        self.notify(Light.BrightnessProperty, brightness)
 
-    async def set_lightness_unack(self, lightness, **kwargs):
-        self.notify(Light.BrightnessProperty, lightness)
+    async def set_kelvin(self, temperature):
+        """temperature in Kelvin (800-20000)"""
+        await self._ensure_connected()
+        brightness = self.retained(Light.BrightnessProperty, 128)
+        mesh_brightness = int(brightness / 255 * 65535)
+        await self._gatt.set_ctl(mesh_brightness, temperature)
+        self.notify(Light.TemperatureProperty, temperature)
 
-        client = self._app.elements[0][models.LightLightnessClient]
-        await client.set_lightness_unack(self.unicast, self._app.app_keys[0][0], lightness, **kwargs)
+    async def set_mireds(self, mireds):
+        """temperature in mireds -> converted to Kelvin"""
+        kelvin = 1000000 // mireds
+        await self.set_kelvin(kelvin)
 
-    async def get_lightness(self):
-        client = self._app.elements[0][models.LightLightnessClient]
-        state = await client.get_lightness([self.unicast], self._app.app_keys[0][0])
+    # ------------------------------------------------------------------
+    # Internal helpers
+    # ------------------------------------------------------------------
 
-        result = state[self.unicast]
-        if result is None:
-            logging.warn(f"Received invalid result {state}")
-        elif not isinstance(result, BaseException):
-            self.notify(Light.BrightnessProperty, result["present_lightness"])
-
-    async def set_ctl_unack(self, temperature=None, brightness=None, **kwargs):
-        if temperature:
-            self.notify(Light.TemperatureProperty, temperature)
-        else:
-            temperature = self.retained(Light.TemperatureProperty, 255)
-        if brightness:
-            self.notify(Light.BrightnessProperty, temperature)
-        else:
-            brightness = self.retained(Light.BrightnessProperty, 100)
-
-        client = self._app.elements[0][models.LightCTLClient]
-        await client.set_ctl_unack(self.unicast, self._app.app_keys[0][0], temperature, brightness, **kwargs)
-
-    async def get_ctl(self):
-        client = self._app.elements[0][models.LightCTLClient]
-        state = await client.get_ctl([self.unicast], self._app.app_keys[0][0])
-
-        result = state[self.unicast]
-        if result is None:
-            logging.warn(f"Received invalid result {state}")
-        elif not isinstance(result, BaseException):
-            print(result)
+    async def _ensure_connected(self):
+        if self._gatt is None or not self._gatt.is_connected:
+            logging.warning(f"[Light] {self} not connected, reconnecting...")
+            await self.bind(self._app)
