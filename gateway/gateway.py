@@ -191,49 +191,53 @@ class MqttGateway(Application):
     async def run(self, args):
         async with AsyncExitStack() as stack:
             tasks = await stack.enter_async_context(Tasks())
-
-            # connect to daemon
+    
+            # GATT mode: skip bluetooth-meshd entirely
+            if getattr(args, "gatt", False):
+                logging.info("Running in GATT Proxy mode (no D-Bus)")
+    
+                # initialize all nodes via GATT
+                for node in self._nodes.all():
+                    tasks.spawn(self._try_bind_node(node), f"bind {node}")
+    
+                # start MQTT
+                tasks.spawn(self._messenger.run(self), "run messenger")
+    
+                await tasks.gather()
+                return
+    
+            # --- original D-Bus / advertising bearer path ---
             await stack.enter_async_context(self)
             await self.connect()
-
-            # leave network
+    
             if args.leave:
                 await self.leave()
                 self._nodes.reset()
                 self._nodes.persist()
                 return
-
+    
             try:
-                # set overall application key
                 await self.add_app_key(*self.app_keys[0])
             except:
                 logging.exception(f"Failed to set app key {self._app_keys[0][2].bytes.hex()}")
-
-                # try to re-add application key
                 await self.delete_app_key(self.app_keys[0][0], self.app_keys[0][1])
                 await self.add_app_key(*self.app_keys[0])
-
-            # force reloading keys
+    
             if args.reload:
                 self._new_keys.add("primary_net_key")
                 self._new_keys.add("app_key")
-
-            # configure all keys
+    
             await self._import_keys()
-
-            # run user task if specified
+    
             if "handler" in args:
                 await args.handler(args)
                 return
-
-            # initialize all nodes
+    
             for node in self._nodes.all():
                 tasks.spawn(self._try_bind_node(node), f"bind {node}")
-
-            # start MQTT task
+    
             tasks.spawn(self._messenger.run(self), "run messenger")
-
-            # wait for all tasks
+    
             await tasks.gather()
 
 
@@ -242,6 +246,7 @@ def main():
     parser.add_argument("--leave", action="store_true")
     parser.add_argument("--reload", action="store_true")
     parser.add_argument("--basedir", default="..")
+    parser.add_argument("--gatt", action="store_true", help="Use GATT Proxy bearer instead of bluetooth-meshd")
 
     # module specific CLI interfaces
     subparsers = parser.add_subparsers()
